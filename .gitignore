@@ -1,0 +1,9 @@
+build/
+build-headless/
+*.vpk
+*.velf
+*.self
+*.sfo
+eboot.bin
+param.sfo
+save_rms_*.dat
