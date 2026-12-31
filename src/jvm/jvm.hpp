@@ -12,7 +12,7 @@
 
 namespace jvm {
 
-using Handle = int32_t; // 0 = null, >0 = heap object ID
+using Handle = int32_t; // 0 = null, >0 = direct index into heapSlots_
 
 enum class SlotKind : uint8_t {
     Int = 0,
@@ -23,27 +23,27 @@ enum class SlotKind : uint8_t {
 
 struct Slot {
     SlotKind kind = SlotKind::Int;
-    int64_t val = 0; // int32_t for Int, int64_t for Long, Handle for Ref
+    int64_t val = 0;
 
-    static Slot makeInt(int32_t v) { return Slot{SlotKind::Int, static_cast<int64_t>(v)}; }
-    static Slot makeLong(int64_t v) { return Slot{SlotKind::Long, v}; }
-    static Slot makeLongHigh() { return Slot{SlotKind::LongHigh, 0}; }
-    static Slot makeRef(Handle h) { return Slot{SlotKind::Ref, static_cast<int64_t>(h)}; }
+    static inline Slot makeInt(int32_t v) { return Slot{SlotKind::Int, static_cast<int64_t>(v)}; }
+    static inline Slot makeLong(int64_t v) { return Slot{SlotKind::Long, v}; }
+    static inline Slot makeLongHigh() { return Slot{SlotKind::LongHigh, 0}; }
+    static inline Slot makeRef(Handle h) { return Slot{SlotKind::Ref, static_cast<int64_t>(h)}; }
 
-    int32_t asInt() const { return static_cast<int32_t>(val); }
-    int64_t asLong() const { return val; }
-    Handle asRef() const { return static_cast<Handle>(val); }
+    inline int32_t asInt() const { return static_cast<int32_t>(val); }
+    inline int64_t asLong() const { return val; }
+    inline Handle asRef() const { return static_cast<Handle>(val); }
 };
 
 enum class ObjectKind : uint8_t {
     Instance = 0,
-    ByteArray,    // byte[] and boolean[]
-    CharArray,    // char[] (uint16_t)
-    ShortArray,   // short[] (int16_t)
-    IntArray,     // int[] (int32_t)
-    LongArray,    // long[] (int64_t)
-    RefArray,     // Object[] / multi-dim arrays
-    StringObj     // java/lang/String
+    ByteArray,
+    CharArray,
+    ShortArray,
+    IntArray,
+    LongArray,
+    RefArray,
+    StringObj
 };
 
 struct NativePayload {
@@ -55,62 +55,94 @@ struct HeapObject {
     Handle id = 0;
     ObjectKind kind = ObjectKind::Instance;
     ClassInfo* cls = nullptr;
-    std::string arrayTypeName; // e.g. "[B", "[[I", "[Lb;"
+    std::string arrayTypeName;
     bool marked = false;
 
-    // Instance fields
     std::vector<Slot> fields;
-
-    // Array payloads
     std::vector<int8_t> byteArr;
     std::vector<uint16_t> charArr;
     std::vector<int16_t> shortArr;
     std::vector<int32_t> intArr;
     std::vector<int64_t> longArr;
     std::vector<Handle> refArr;
-
-    // String payload (UTF-16 code units matching Java charAt/length)
     std::u16string strVal;
-
-    // Native C++ attachment (for Image, Graphics, Player, Hashtable, InputStream, etc.)
     std::shared_ptr<NativePayload> native;
 };
 
 struct CallFrame {
+    static constexpr int kInlineSlots = 32;
+
     ClassInfo* cls = nullptr;
     MethodInfo* method = nullptr;
-    std::vector<Slot> locals;
-    std::vector<Slot> stack;
+    Slot* locals = nullptr;
+    Slot* stack = nullptr;
+    int32_t localCount = 0;
+    int32_t stackCap = 0;
     int32_t sp = 0;
     uint32_t pc = 0;
 
-    void push(const Slot& s) {
-        if (sp >= static_cast<int32_t>(stack.size())) stack.resize(sp + 8);
+    Slot inlineLocals[kInlineSlots];
+    Slot inlineStack[kInlineSlots];
+    std::vector<Slot> heapLocals;
+    std::vector<Slot> heapStack;
+
+    void init(ClassInfo* c, MethodInfo* m, int minLocals) {
+        cls = c;
+        method = m;
+        sp = 0;
+        pc = 0;
+        localCount = (m->maxLocals > minLocals ? m->maxLocals : minLocals) + 2;
+        stackCap = m->maxStack + 8;
+
+        if (localCount <= kInlineSlots) {
+            locals = inlineLocals;
+            for (int i = 0; i < localCount; ++i) locals[i] = Slot::makeInt(0);
+        } else {
+            heapLocals.assign(static_cast<size_t>(localCount), Slot::makeInt(0));
+            locals = heapLocals.data();
+        }
+
+        if (stackCap <= kInlineSlots) {
+            stack = inlineStack;
+        } else {
+            heapStack.resize(static_cast<size_t>(stackCap));
+            stack = heapStack.data();
+        }
+    }
+
+    inline void push(const Slot& s) {
+        if (__builtin_expect(sp >= stackCap, 0)) {
+            int newCap = stackCap * 2 + 8;
+            if (stack == inlineStack) {
+                heapStack.resize(static_cast<size_t>(newCap));
+                for (int i = 0; i < sp; ++i) heapStack[i] = inlineStack[i];
+            } else {
+                heapStack.resize(static_cast<size_t>(newCap));
+            }
+            stack = heapStack.data();
+            stackCap = newCap;
+        }
         stack[sp++] = s;
     }
-    void pushInt(int32_t v) { push(Slot::makeInt(v)); }
-    void pushRef(Handle h) { push(Slot::makeRef(h)); }
-    void pushLong(int64_t v) {
+    inline void pushInt(int32_t v) { push(Slot::makeInt(v)); }
+    inline void pushRef(Handle h) { push(Slot::makeRef(h)); }
+    inline void pushLong(int64_t v) {
         push(Slot::makeLong(v));
         push(Slot::makeLongHigh());
     }
-    Slot pop() {
-        if (sp <= 0) return Slot::makeInt(0);
-        return stack[--sp];
+    inline Slot pop() {
+        return (__builtin_expect(sp > 0, 1)) ? stack[--sp] : Slot::makeInt(0);
     }
-    int32_t popInt() { return pop().asInt(); }
-    Handle popRef() { return pop().asRef(); }
-    int64_t popLong() {
-        (void)pop(); // LongHigh
+    inline int32_t popInt() { return pop().asInt(); }
+    inline Handle popRef() { return pop().asRef(); }
+    inline int64_t popLong() {
+        (void)pop();
         return pop().asLong();
     }
 };
 
 class Jvm;
 
-// Native method handler: args[0] is 'this' for non-static methods.
-// For wide (long) arguments, args still includes the LongHigh slot matching JVM calling convention.
-// Return value (if any) is placed in retVal (and set hasRet=true, isWideRet=true for long).
 struct NativeCallResult {
     bool hasRet = false;
     bool isWide = false;
@@ -126,15 +158,12 @@ public:
 
     JarLoader& jar() { return jar_; }
 
-    // Class loading & initialization
     ClassInfo* loadClass(const std::string& name);
     ClassInfo* registerNativeClass(const std::string& name, const std::string& superName = "java/lang/Object");
     void ensureInitialized(ClassInfo* cls);
 
-    // Native method registration: key = "cls.name:desc"
     void registerNative(const std::string& cls, const std::string& name, const std::string& desc, NativeMethodFn fn);
 
-    // Heap allocation & access
     Handle allocObject(ClassInfo* cls);
     Handle allocObjectByName(const std::string& clsName);
     Handle allocStringUtf8(const std::string& utf8);
@@ -147,40 +176,39 @@ public:
     Handle allocRefArray(const std::string& elemClassOrDesc, int32_t len);
     Handle allocMultiArray(const std::string& desc, const std::vector<int32_t>& dims, size_t dimIdx);
 
-    HeapObject* getObject(Handle h);
+    // O(1) direct flat-table object lookup
+    inline HeapObject* getObject(Handle h) {
+        if (__builtin_expect(h <= 0 || static_cast<size_t>(h) >= heapSlots_.size(), 0)) return nullptr;
+        return heapSlots_[static_cast<size_t>(h)].get();
+    }
+
     std::string getStringUtf8(Handle h);
     std::u16string getStringUtf16(Handle h);
 
-    // Pinning handles across GC
     void pinHandle(Handle h);
     void unpinHandle(Handle h);
     void collectGarbage();
-    size_t heapObjectCount() const { return heap_.size(); }
+    size_t heapObjectCount() const { return liveObjectCount_; }
 
-    // Static fields
     std::vector<Slot>& getStaticFields(ClassInfo* cls);
     bool findStaticField(ClassInfo* cls, const std::string& name, const std::string& desc, ClassInfo*& ownerCls, int32_t& slot);
     int32_t findInstanceField(ClassInfo* cls, const std::string& name, const std::string& desc);
 
-    // Type checking
     bool isSubclassOf(ClassInfo* sub, const std::string& targetName);
     bool isInstanceOf(Handle h, const std::string& targetName);
 
-    // Execution
+    NativeCallResult invokeMethod(ClassInfo* cls, MethodInfo* method, const Slot* args, int argCount);
     NativeCallResult invokeMethod(ClassInfo* cls, MethodInfo* method, const std::vector<Slot>& args);
     NativeCallResult invokeVirtualByName(Handle target, const std::string& name, const std::string& desc, const std::vector<Slot>& extraArgs = {});
     NativeCallResult invokeStaticByName(const std::string& clsName, const std::string& name, const std::string& desc, const std::vector<Slot>& args = {});
 
-    // Exceptions
     void throwException(const std::string& excClass, const std::string& message = "");
-    bool hasPendingException() const { return pendingException_ != 0; }
+    inline bool hasPendingException() const { return pendingException_ != 0; }
     Handle takePendingException() { Handle h = pendingException_; pendingException_ = 0; return h; }
 
-    // Execution abort / stop flag
     void requestStop() { stopRequested_ = true; }
     bool isStopRequested() const { return stopRequested_; }
 
-    // GC guard for native methods holding temporary handles
     struct TempRootGuard {
         Jvm& vm;
         size_t savedSize;
@@ -195,17 +223,17 @@ private:
     std::unordered_map<ClassInfo*, std::vector<Slot>> staticFields_;
     std::unordered_map<std::string, NativeMethodFn> natives_;
 
-    // Constant pool interned string cache: (ClassInfo*, cpIdx) -> Handle
-    std::unordered_map<uint64_t, Handle> cpStrings_;
-
-    // Heap
-    std::unordered_map<Handle, std::unique_ptr<HeapObject>> heap_;
-    Handle nextHandle_ = 1;
+    // O(1) direct-indexed heap table + free list
+    std::vector<std::unique_ptr<HeapObject>> heapSlots_;
+    std::vector<Handle> freeHandles_;
+    size_t liveObjectCount_ = 0;
     size_t gcThreshold_ = 16384;
     std::vector<Handle> pinnedHandles_;
     std::vector<Handle> tempRoots_;
 
-    // Active frames stack (stored via pointers for GC root scanning across re-entrant calls)
+    // Cached string constants rooted for GC
+    std::vector<Handle> cpStringRoots_;
+
     std::vector<CallFrame*> activeFrames_;
 
     Handle pendingException_ = 0;
@@ -221,6 +249,9 @@ private:
     bool dispatchInvoke(uint8_t op, CallFrame& frame, uint16_t cpIdx);
     bool handleExceptionInFrame(CallFrame& frame, uint32_t throwPc);
     Handle getCpString(ClassInfo* cls, uint16_t cpIdx);
+    ResolvedCpEntry& resolveStaticFieldCp(ClassInfo* cls, uint16_t cpIdx);
+    ResolvedCpEntry& resolveInstFieldCp(ClassInfo* cls, uint16_t cpIdx);
+    ClassInfo* resolveClassCp(ClassInfo* cls, uint16_t cpIdx);
 };
 
 } // namespace jvm

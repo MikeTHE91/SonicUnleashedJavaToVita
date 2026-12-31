@@ -140,6 +140,7 @@ bool parseClassFile(const uint8_t* data, size_t size, ClassInfo& out) {
 
     uint16_t cpCount = r.u2();
     out.cp.assign(cpCount, ConstantPoolEntry{});
+    out.cpCache.assign(cpCount, ResolvedCpEntry{});
 
     for (uint16_t i = 1; i < cpCount; ++i) {
         uint8_t tag = r.u1();

@@ -42,7 +42,7 @@ else()
   set(VITA_TITLEID  "SOUN00129")
   set(VITA_VERSION  "01.29")
 
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O2 -Wall -Wno-unused-parameter")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard -ffast-math -Wall -Wno-unused-parameter")
 
   add_executable(${PROJECT_NAME}
     ${CORE_SOURCES}

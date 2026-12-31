@@ -1,4 +1,4 @@
-name: Build PS Vita VPK
+name: Build & Release PS Vita VPK
 
 on:
   push:
@@ -50,8 +50,13 @@ jobs:
 
       - name: Inspect packaged VPK
         run: |
+          test -s build/SonicUnleashedVita.vpk
           ls -lh build/SonicUnleashedVita.vpk
-          unzip -l build/SonicUnleashedVita.vpk
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -l build/SonicUnleashedVita.vpk
+          elif command -v python3 >/dev/null 2>&1; then
+            python3 -m zipfile -l build/SonicUnleashedVita.vpk
+          fi
 
       - name: Upload VPK artifact
         uses: actions/upload-artifact@v4
@@ -60,8 +65,48 @@ jobs:
           path: build/SonicUnleashedVita.vpk
           if-no-files-found: error
 
-      - name: Attach VPK to GitHub Release (on tag push)
-        if: startsWith(github.ref, 'refs/tags/v')
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ verify-core, build-vpk ]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download built VPK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: SonicUnleashedVita-vpk
+          path: release-assets
+
+      - name: Determine release tag
+        id: release_meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v1.29-vita"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release with VPK
         uses: softprops/action-gh-release@v2
         with:
-          files: build/SonicUnleashedVita.vpk
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: Sonic Unleashed PS Vita (${{ steps.release_meta.outputs.tag }})
+          generate_release_notes: false
+          make_latest: true
+          body: |
+            ## Sonic Unleashed — PS Vita Port (${{ steps.release_meta.outputs.tag }})
+
+            Native PlayStation Vita port of **Sonic Unleashed (J2ME v1.29)** (`SOUN00129`).
+
+            ### Highlights
+            - **960×544 Fullscreen Mode** by default (plus Aspect Fit with Day/Night bezel, 2× Integer Sharp, and Wide Zoom Fill in the `SELECT` menu)
+            - **Optimized Inline-Cached J2ME VM** with O(1) flat heap lookup and Cortex-A9 NEON `-O3` optimizations
+            - **32-Voice Compact General MIDI Bank Synth** (zero SoundFont bloat, responsive `SceAudio` playback)
+            - **Retro Scanlines, Game Speed Modes (1.0× / 1.35× / 1.75×), FPS HUD, Right-Stick Diagonal Shortcuts**, and persistent settings & RMS saves in `ux0:data/SOUN00129/`
+            - **Full LiveArea Icons & Splash Assets** (`icon0.png`, `bg.png`, `startup.png`, `pic0.png`, `template.xml`)
+
+            ### Install
+            Transfer `SonicUnleashedVita.vpk` to `ux0:` via VitaShell and press **✕** to install.
+          files: |
+            release-assets/SonicUnleashedVita.vpk

@@ -24,7 +24,6 @@ inline int32_t readS32BE(const uint8_t* p) {
                                 static_cast<uint32_t>(p[3]));
 }
 
-// Decode UTF-8 / Modified UTF-8 to UTF-16
 std::u16string utf8ToUtf16(const std::string& s) {
     std::u16string out;
     out.reserve(s.size());
@@ -74,6 +73,9 @@ std::string utf16ToUtf8(const std::u16string& u) {
 } // namespace
 
 Jvm::Jvm(JarLoader& jar) : jar_(jar) {
+    heapSlots_.reserve(4096);
+    heapSlots_.push_back(nullptr); // Handle 0 = null
+
     registerNativeClass("java/lang/Object", "");
     registerNativeClass("java/lang/Throwable", "java/lang/Object");
     registerNativeClass("java/lang/Exception", "java/lang/Throwable");
@@ -127,11 +129,9 @@ ClassInfo* Jvm::loadClass(const std::string& name) {
     auto it = classes_.find(name);
     if (it != classes_.end()) return it->second.get();
 
-    // Array classes or standard java/javax classes not in JAR
     std::string classPath = name + ".class";
     const auto* bytes = jar_.getEntry(classPath);
     if (!bytes) {
-        // Create native stub class on demand
         return registerNativeClass(name, "java/lang/Object");
     }
 
@@ -191,7 +191,7 @@ void Jvm::ensureInitialized(ClassInfo* cls) {
 
     auto it = cls->methodMap.find("<clinit>:()V");
     if (it != cls->methodMap.end()) {
-        invokeMethod(cls, it->second, {});
+        invokeMethod(cls, it->second, nullptr, 0);
         if (hasPendingException()) {
             platform::logError("Exception during <clinit> of %s", cls->name.c_str());
             takePendingException();
@@ -209,7 +209,6 @@ std::vector<Slot>& Jvm::getStaticFields(ClassInfo* cls) {
 
 bool Jvm::findStaticField(ClassInfo* cls, const std::string& name, const std::string& desc, ClassInfo*& ownerCls, int32_t& slot) {
     std::string key = name + ":" + desc;
-    // Walk class hierarchy
     for (ClassInfo* c = cls; c != nullptr; c = c->superClass) {
         auto it = c->staticFieldMap.find(key);
         if (it != c->staticFieldMap.end()) {
@@ -217,7 +216,6 @@ bool Jvm::findStaticField(ClassInfo* cls, const std::string& name, const std::st
             slot = it->second;
             return true;
         }
-        // Check implemented interfaces
         for (const auto& ifName : c->interfaces) {
             ClassInfo* iface = loadClass(ifName);
             if (iface) {
@@ -247,16 +245,22 @@ int32_t Jvm::findInstanceField(ClassInfo* cls, const std::string& name, const st
 Handle Jvm::allocRawObject(ObjectKind kind, ClassInfo* cls) {
     maybeGc();
     auto obj = std::make_unique<HeapObject>();
-    Handle id = nextHandle_++;
-    if (nextHandle_ <= 0) nextHandle_ = 1;
-    while (heap_.find(id) != heap_.end()) {
-        id = nextHandle_++;
-        if (nextHandle_ <= 0) nextHandle_ = 1;
+    Handle id = 0;
+    if (!freeHandles_.empty()) {
+        id = freeHandles_.back();
+        freeHandles_.pop_back();
+        obj->id = id;
+        obj->kind = kind;
+        obj->cls = cls;
+        heapSlots_[static_cast<size_t>(id)] = std::move(obj);
+    } else {
+        id = static_cast<Handle>(heapSlots_.size());
+        obj->id = id;
+        obj->kind = kind;
+        obj->cls = cls;
+        heapSlots_.push_back(std::move(obj));
     }
-    obj->id = id;
-    obj->kind = kind;
-    obj->cls = cls;
-    heap_[id] = std::move(obj);
+    liveObjectCount_++;
     return id;
 }
 
@@ -267,7 +271,6 @@ Handle Jvm::allocObject(ClassInfo* cls) {
     HeapObject* obj = getObject(h);
     obj->fields.assign(cls->instanceFieldCount, Slot::makeInt(0));
 
-    // Initialize reference & long slots with proper kinds across inheritance chain
     for (ClassInfo* c = cls; c != nullptr; c = c->superClass) {
         for (const auto& f : c->fields) {
             if (f.isStatic() || f.slot < 0 || f.slot >= cls->instanceFieldCount) continue;
@@ -384,12 +387,6 @@ Handle Jvm::allocMultiArray(const std::string& desc, const std::vector<int32_t>&
     return arrH;
 }
 
-HeapObject* Jvm::getObject(Handle h) {
-    if (h <= 0) return nullptr;
-    auto it = heap_.find(h);
-    return (it != heap_.end()) ? it->second.get() : nullptr;
-}
-
 std::string Jvm::getStringUtf8(Handle h) {
     HeapObject* o = getObject(h);
     if (!o || o->kind != ObjectKind::StringObj) return "";
@@ -412,10 +409,10 @@ void Jvm::unpinHandle(Handle h) {
 }
 
 void Jvm::maybeGc() {
-    if (!gcInProgress_ && heap_.size() >= gcThreshold_) {
+    if (!gcInProgress_ && liveObjectCount_ >= gcThreshold_) {
         collectGarbage();
-        if (heap_.size() >= gcThreshold_ / 2) {
-            gcThreshold_ = heap_.size() * 2 + 4096;
+        if (liveObjectCount_ >= gcThreshold_ / 2) {
+            gcThreshold_ = liveObjectCount_ * 2 + 4096;
         }
     }
 }
@@ -426,9 +423,8 @@ void Jvm::markHandle(Handle h) {
     worklist.push_back(h);
 
     auto enqueue = [&](Handle child) {
-        if (child <= 0) return;
-        auto it = heap_.find(child);
-        if (it != heap_.end() && !it->second->marked) {
+        HeapObject* co = getObject(child);
+        if (co && !co->marked) {
             worklist.push_back(child);
         }
     };
@@ -436,9 +432,8 @@ void Jvm::markHandle(Handle h) {
     while (!worklist.empty()) {
         Handle cur = worklist.back();
         worklist.pop_back();
-        auto it = heap_.find(cur);
-        if (it == heap_.end() || it->second->marked) continue;
-        HeapObject* o = it->second.get();
+        HeapObject* o = getObject(cur);
+        if (!o || o->marked) continue;
         o->marked = true;
 
         for (const auto& s : o->fields) {
@@ -457,39 +452,35 @@ void Jvm::collectGarbage() {
     if (gcInProgress_) return;
     gcInProgress_ = true;
 
-    for (auto& kv : heap_) {
-        kv.second->marked = false;
+    for (size_t i = 1; i < heapSlots_.size(); ++i) {
+        if (heapSlots_[i]) heapSlots_[i]->marked = false;
     }
 
-    // 1. Static fields
     for (const auto& kv : staticFields_) {
         for (const auto& s : kv.second) {
             if (s.kind == SlotKind::Ref) markHandle(s.asRef());
         }
     }
 
-    // 2. Active call frames
     for (const CallFrame* f : activeFrames_) {
-        for (const auto& s : f->locals) {
-            if (s.kind == SlotKind::Ref) markHandle(s.asRef());
+        for (int32_t i = 0; i < f->localCount; ++i) {
+            if (f->locals[i].kind == SlotKind::Ref) markHandle(f->locals[i].asRef());
         }
-        for (int32_t i = 0; i < f->sp && i < static_cast<int32_t>(f->stack.size()); ++i) {
+        for (int32_t i = 0; i < f->sp && i < f->stackCap; ++i) {
             if (f->stack[i].kind == SlotKind::Ref) markHandle(f->stack[i].asRef());
         }
     }
 
-    // 3. Pinned, temp roots, CP strings, pending exception
     for (Handle h : pinnedHandles_) markHandle(h);
     for (Handle h : tempRoots_) markHandle(h);
-    for (const auto& kv : cpStrings_) markHandle(kv.second);
+    for (Handle h : cpStringRoots_) markHandle(h);
     markHandle(pendingException_);
 
-    // Sweep
-    for (auto it = heap_.begin(); it != heap_.end(); ) {
-        if (!it->second->marked) {
-            it = heap_.erase(it);
-        } else {
-            ++it;
+    for (size_t i = 1; i < heapSlots_.size(); ++i) {
+        if (heapSlots_[i] && !heapSlots_[i]->marked) {
+            heapSlots_[i].reset();
+            freeHandles_.push_back(static_cast<Handle>(i));
+            liveObjectCount_--;
         }
     }
 
@@ -515,7 +506,6 @@ bool Jvm::isInstanceOf(Handle h, const std::string& targetName) {
     if (!o) return false;
     if (targetName == "java/lang/Object") return true;
     if (o->kind != ObjectKind::Instance && o->kind != ObjectKind::StringObj) {
-        // Array check: permissive for compatible array descriptors
         if (!targetName.empty() && targetName[0] == '[') {
             return true;
         }
@@ -529,13 +519,67 @@ void Jvm::throwException(const std::string& excClass, const std::string& /*messa
 }
 
 Handle Jvm::getCpString(ClassInfo* cls, uint16_t cpIdx) {
-    uint64_t key = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cls)) << 16) | cpIdx;
-    auto it = cpStrings_.find(key);
-    if (it != cpStrings_.end()) return it->second;
+    ResolvedCpEntry& cache = cls->cpCache[cpIdx];
+    if (__builtin_expect(cache.kind == 2, 1)) {
+        return cache.stringHandle;
+    }
     const std::string& utf8 = cls->cpUtf8(cls->cp[cpIdx].index1);
     Handle h = allocStringUtf8(utf8);
-    cpStrings_[key] = h;
+    cache.kind = 2;
+    cache.stringHandle = h;
+    cpStringRoots_.push_back(h);
     return h;
+}
+
+ClassInfo* Jvm::resolveClassCp(ClassInfo* cls, uint16_t cpIdx) {
+    ResolvedCpEntry& cache = cls->cpCache[cpIdx];
+    if (__builtin_expect(cache.kind == 1, 1)) {
+        return cache.targetCls;
+    }
+    ClassInfo* c = loadClass(cls->cpClassName(cpIdx));
+    cache.kind = 1;
+    cache.targetCls = c;
+    return c;
+}
+
+ResolvedCpEntry& Jvm::resolveStaticFieldCp(ClassInfo* cls, uint16_t cpIdx) {
+    ResolvedCpEntry& cache = cls->cpCache[cpIdx];
+    if (__builtin_expect(cache.kind == 3, 1)) {
+        return cache;
+    }
+    std::string fCls, fName, fDesc;
+    cls->cpMemberRef(cpIdx, fCls, fName, fDesc);
+    ClassInfo* targetCls = loadClass(fCls);
+    ensureInitialized(targetCls);
+    ClassInfo* owner = nullptr;
+    int32_t slot = -1;
+    cache.kind = 3;
+    cache.targetCls = targetCls;
+    cache.isWide = (fDesc == "J");
+    if (findStaticField(targetCls, fName, fDesc, owner, slot)) {
+        ensureInitialized(owner);
+        cache.ownerCls = owner;
+        cache.fieldSlot = slot;
+    } else {
+        NativeMethodFn* nf = findNative(targetCls, fCls, "$get_" + fName, fDesc);
+        cache.resolvedNativePtr = reinterpret_cast<void*>(nf);
+    }
+    return cache;
+}
+
+ResolvedCpEntry& Jvm::resolveInstFieldCp(ClassInfo* cls, uint16_t cpIdx) {
+    ResolvedCpEntry& cache = cls->cpCache[cpIdx];
+    if (__builtin_expect(cache.kind == 4, 1)) {
+        return cache;
+    }
+    std::string fCls, fName, fDesc;
+    cls->cpMemberRef(cpIdx, fCls, fName, fDesc);
+    ClassInfo* refCls = loadClass(fCls);
+    cache.kind = 4;
+    cache.targetCls = refCls;
+    cache.isWide = (fDesc == "J");
+    cache.fieldSlot = refCls ? findInstanceField(refCls, fName, fDesc) : -1;
+    return cache;
 }
 
 MethodInfo* Jvm::resolveMethod(ClassInfo* startCls, const std::string& name, const std::string& desc, ClassInfo*& definingCls) {
@@ -585,6 +629,10 @@ bool Jvm::handleExceptionInFrame(CallFrame& frame, uint32_t throwPc) {
     return false;
 }
 
+NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std::vector<Slot>& args) {
+    return invokeMethod(cls, method, args.empty() ? nullptr : args.data(), static_cast<int>(args.size()));
+}
+
 NativeCallResult Jvm::invokeVirtualByName(Handle target, const std::string& name, const std::string& desc, const std::vector<Slot>& extraArgs) {
     HeapObject* obj = getObject(target);
     if (!obj) return {};
@@ -596,7 +644,7 @@ NativeCallResult Jvm::invokeVirtualByName(Handle target, const std::string& name
     ClassInfo* defCls = nullptr;
     MethodInfo* m = resolveMethod(obj->cls, name, desc, defCls);
     if (m && !m->code.empty()) {
-        return invokeMethod(defCls, m, args);
+        return invokeMethod(defCls, m, args.data(), static_cast<int>(args.size()));
     }
     NativeMethodFn* nf = findNative(obj->cls, obj->cls ? obj->cls->name : "", name, desc);
     if (nf) {
@@ -612,7 +660,7 @@ NativeCallResult Jvm::invokeStaticByName(const std::string& clsName, const std::
     ClassInfo* defCls = nullptr;
     MethodInfo* m = resolveMethod(cls, name, desc, defCls);
     if (m && !m->code.empty()) {
-        return invokeMethod(defCls, m, args);
+        return invokeMethod(defCls, m, args.empty() ? nullptr : args.data(), static_cast<int>(args.size()));
     }
     NativeMethodFn* nf = findNative(cls, clsName, name, desc);
     if (nf) {
@@ -622,88 +670,122 @@ NativeCallResult Jvm::invokeStaticByName(const std::string& clsName, const std::
 }
 
 bool Jvm::dispatchInvoke(uint8_t op, CallFrame& frame, uint16_t cpIdx) {
-    std::string clsName, methodName, desc;
-    frame.cls->cpMemberRef(cpIdx, clsName, methodName, desc);
+    ResolvedCpEntry& cache = frame.cls->cpCache[cpIdx];
+    if (__builtin_expect(cache.kind != 5, 0)) {
+        frame.cls->cpMemberRef(cpIdx, cache.cachedClsName, cache.cachedName, cache.cachedDesc);
+        cache.argSlots = countDescriptorArgSlots(cache.cachedDesc, cache.retVal, cache.retWide);
+        cache.targetCls = loadClass(cache.cachedClsName);
+        if (op == 0xB8) {
+            ensureInitialized(cache.targetCls);
+            ClassInfo* defCls = nullptr;
+            MethodInfo* m = resolveMethod(cache.targetCls, cache.cachedName, cache.cachedDesc, defCls);
+            if (m && !m->code.empty()) {
+                cache.resolvedDefCls = defCls;
+                cache.resolvedMethod = m;
+            } else {
+                cache.resolvedNativePtr = reinterpret_cast<void*>(findNative(cache.targetCls, cache.cachedClsName, cache.cachedName, cache.cachedDesc));
+            }
+        } else if (op == 0xB7) {
+            ClassInfo* defCls = nullptr;
+            MethodInfo* m = resolveMethod(cache.targetCls, cache.cachedName, cache.cachedDesc, defCls);
+            if (m && !m->code.empty()) {
+                cache.resolvedDefCls = defCls;
+                cache.resolvedMethod = m;
+            } else {
+                cache.resolvedNativePtr = reinterpret_cast<void*>(findNative(cache.targetCls, cache.cachedClsName, cache.cachedName, cache.cachedDesc));
+            }
+        }
+        cache.kind = 5;
+    }
 
-    bool retVal = false, retWide = false;
-    int argSlots = countDescriptorArgSlots(desc, retVal, retWide);
-    int totalSlots = argSlots + (op == 0xB8 ? 0 : 1);
-
-    std::vector<Slot> args(totalSlots);
+    const int totalSlots = cache.argSlots + (op == 0xB8 ? 0 : 1);
+    Slot stackArgs[24];
+    std::vector<Slot> heapArgs;
+    Slot* argPtr = stackArgs;
+    if (__builtin_expect(totalSlots > 24, 0)) {
+        heapArgs.resize(static_cast<size_t>(totalSlots));
+        argPtr = heapArgs.data();
+    }
     for (int i = totalSlots - 1; i >= 0; --i) {
-        args[i] = frame.pop();
+        argPtr[i] = frame.pop();
     }
 
     NativeCallResult res{};
 
-    if (op == 0xB8) { // invokestatic
-        ClassInfo* targetCls = loadClass(clsName);
-        ensureInitialized(targetCls);
-        ClassInfo* defCls = nullptr;
-        MethodInfo* m = resolveMethod(targetCls, methodName, desc, defCls);
-        if (m && !m->code.empty()) {
-            res = invokeMethod(defCls, m, args);
+    if (op == 0xB8) { // invokestatic (pre-resolved O(1))
+        if (cache.resolvedMethod) {
+            res = invokeMethod(cache.resolvedDefCls, cache.resolvedMethod, argPtr, totalSlots);
+        } else if (cache.resolvedNativePtr) {
+            std::vector<Slot> nargs(argPtr, argPtr + totalSlots);
+            res = (*reinterpret_cast<NativeMethodFn*>(cache.resolvedNativePtr))(*this, nargs);
         } else {
-            NativeMethodFn* nf = findNative(targetCls, clsName, methodName, desc);
-            if (nf) {
-                res = (*nf)(*this, args);
-            } else {
-                platform::logError("Unimplemented static method: %s.%s%s", clsName.c_str(), methodName.c_str(), desc.c_str());
-                return false;
-            }
+            platform::logError("Unimplemented static method: %s.%s%s", cache.cachedClsName.c_str(), cache.cachedName.c_str(), cache.cachedDesc.c_str());
+            return false;
         }
-    } else if (op == 0xB7) { // invokespecial
-        Handle thisRef = args[0].asRef();
-        if (thisRef == 0) {
+    } else if (op == 0xB7) { // invokespecial (pre-resolved O(1))
+        if (__builtin_expect(argPtr[0].asRef() == 0, 0)) {
             throwException("java/lang/NullPointerException");
             return false;
         }
-        ClassInfo* targetCls = loadClass(clsName);
-        ClassInfo* defCls = nullptr;
-        MethodInfo* m = resolveMethod(targetCls, methodName, desc, defCls);
-        if (m && !m->code.empty()) {
-            res = invokeMethod(defCls, m, args);
+        if (cache.resolvedMethod) {
+            res = invokeMethod(cache.resolvedDefCls, cache.resolvedMethod, argPtr, totalSlots);
+        } else if (cache.resolvedNativePtr) {
+            std::vector<Slot> nargs(argPtr, argPtr + totalSlots);
+            res = (*reinterpret_cast<NativeMethodFn*>(cache.resolvedNativePtr))(*this, nargs);
+        } else if (cache.cachedName == "<init>" && cache.cachedDesc == "()V") {
+            // Empty native base constructor
         } else {
-            NativeMethodFn* nf = findNative(targetCls, clsName, methodName, desc);
-            if (nf) {
-                res = (*nf)(*this, args);
-            } else if (methodName == "<init>" && desc == "()V") {
-                // Default empty constructor for native base classes
-            } else {
-                platform::logError("Unimplemented special method: %s.%s%s", clsName.c_str(), methodName.c_str(), desc.c_str());
-                return false;
-            }
+            platform::logError("Unimplemented special method: %s.%s%s", cache.cachedClsName.c_str(), cache.cachedName.c_str(), cache.cachedDesc.c_str());
+            return false;
         }
-    } else { // invokevirtual (0xB6) or invokeinterface (0xB9)
-        Handle thisRef = args[0].asRef();
-        HeapObject* obj = getObject(thisRef);
-        if (!obj) {
+    } else { // invokevirtual (0xB6) or invokeinterface (0xB9) with Monomorphic Inline Cache
+        HeapObject* obj = getObject(argPtr[0].asRef());
+        if (__builtin_expect(!obj, 0)) {
             throwException("java/lang/NullPointerException");
             return false;
         }
-        ClassInfo* defCls = nullptr;
-        MethodInfo* m = resolveMethod(obj->cls, methodName, desc, defCls);
-        if (m && !m->code.empty()) {
-            res = invokeMethod(defCls, m, args);
+        ClassInfo* recvCls = obj->cls;
+        if (__builtin_expect(cache.cachedReceiverCls == recvCls, 1)) {
+            if (cache.resolvedMethod) {
+                res = invokeMethod(cache.resolvedDefCls, cache.resolvedMethod, argPtr, totalSlots);
+            } else if (cache.resolvedNativePtr) {
+                std::vector<Slot> nargs(argPtr, argPtr + totalSlots);
+                res = (*reinterpret_cast<NativeMethodFn*>(cache.resolvedNativePtr))(*this, nargs);
+            }
         } else {
-            NativeMethodFn* nf = findNative(obj->cls, clsName, methodName, desc);
-            if (nf) {
-                res = (*nf)(*this, args);
+            ClassInfo* defCls = nullptr;
+            MethodInfo* m = resolveMethod(recvCls, cache.cachedName, cache.cachedDesc, defCls);
+            if (m && !m->code.empty()) {
+                cache.cachedReceiverCls = recvCls;
+                cache.resolvedDefCls = defCls;
+                cache.resolvedMethod = m;
+                cache.resolvedNativePtr = nullptr;
+                res = invokeMethod(defCls, m, argPtr, totalSlots);
             } else {
-                platform::logError("Unimplemented virtual/iface method: %s.%s%s (runtime %s)",
-                                   clsName.c_str(), methodName.c_str(), desc.c_str(),
-                                   obj->cls ? obj->cls->name.c_str() : "null");
-                return false;
+                NativeMethodFn* nf = findNative(recvCls, cache.cachedClsName, cache.cachedName, cache.cachedDesc);
+                if (nf) {
+                    cache.cachedReceiverCls = recvCls;
+                    cache.resolvedDefCls = nullptr;
+                    cache.resolvedMethod = nullptr;
+                    cache.resolvedNativePtr = reinterpret_cast<void*>(nf);
+                    std::vector<Slot> nargs(argPtr, argPtr + totalSlots);
+                    res = (*nf)(*this, nargs);
+                } else {
+                    platform::logError("Unimplemented virtual/iface method: %s.%s%s (runtime %s)",
+                                       cache.cachedClsName.c_str(), cache.cachedName.c_str(), cache.cachedDesc.c_str(),
+                                       recvCls ? recvCls->name.c_str() : "null");
+                    return false;
+                }
             }
         }
     }
 
-    if (hasPendingException()) {
+    if (__builtin_expect(hasPendingException(), 0)) {
         return false;
     }
 
-    if (retVal) {
-        if (retWide) {
+    if (cache.retVal) {
+        if (cache.retWide) {
             frame.pushLong(res.ret.asLong());
         } else {
             frame.push(res.ret);
@@ -712,19 +794,13 @@ bool Jvm::dispatchInvoke(uint8_t op, CallFrame& frame, uint16_t cpIdx) {
     return true;
 }
 
-NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std::vector<Slot>& args) {
+NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const Slot* args, int argCount) {
     NativeCallResult result{};
     if (!cls || !method || method->code.empty()) return result;
 
     CallFrame frame;
-    frame.cls = cls;
-    frame.method = method;
-    frame.locals.assign(std::max<size_t>(method->maxLocals, args.size()) + 2, Slot::makeInt(0));
-    frame.stack.assign(method->maxStack + 8, Slot::makeInt(0));
-    frame.sp = 0;
-    frame.pc = 0;
-
-    for (size_t i = 0; i < args.size(); ++i) {
+    frame.init(cls, method, argCount);
+    for (int i = 0; i < argCount; ++i) {
         frame.locals[i] = args[i];
     }
 
@@ -742,8 +818,8 @@ NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std
         uint8_t op = code[frame.pc++];
 
         switch (op) {
-            case 0x00: break; // nop
-            case 0x01: frame.pushRef(0); break; // aconst_null
+            case 0x00: break;
+            case 0x01: frame.pushRef(0); break;
             case 0x02: frame.pushInt(-1); break;
             case 0x03: frame.pushInt(0); break;
             case 0x04: frame.pushInt(1); break;
@@ -754,19 +830,19 @@ NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std
             case 0x09: frame.pushLong(0); break;
             case 0x0A: frame.pushLong(1); break;
 
-            case 0x10: { // bipush
+            case 0x10: {
                 int8_t v = static_cast<int8_t>(code[frame.pc++]);
                 frame.pushInt(static_cast<int32_t>(v));
                 break;
             }
-            case 0x11: { // sipush
+            case 0x11: {
                 int16_t v = readS16BE(code + frame.pc);
                 frame.pc += 2;
                 frame.pushInt(static_cast<int32_t>(v));
                 break;
             }
-            case 0x12: // ldc
-            case 0x13: { // ldc_w
+            case 0x12:
+            case 0x13: {
                 uint16_t idx = (op == 0x12) ? code[frame.pc++] : (frame.pc += 2, readU16BE(code + frame.pc - 2));
                 const auto& e = cls->cp[idx];
                 if (e.tag == 3 || e.tag == 4) frame.pushInt(e.intVal);
@@ -774,7 +850,7 @@ NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std
                 else frame.pushRef(0);
                 break;
             }
-            case 0x14: { // ldc2_w
+            case 0x14: {
                 uint16_t idx = readU16BE(code + frame.pc);
                 frame.pc += 2;
                 frame.pushLong(cls->cp[idx].longVal);
@@ -800,60 +876,60 @@ NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std
             case 0x2C: frame.pushRef(frame.locals[2].asRef()); break;
             case 0x2D: frame.pushRef(frame.locals[3].asRef()); break;
 
-            case 0x2E: { // iaload
+            case 0x2E: {
                 int32_t idx = frame.popInt();
                 HeapObject* arr = getObject(frame.popRef());
-                if (!arr || idx < 0 || static_cast<size_t>(idx) >= arr->intArr.size()) {
+                if (__builtin_expect(!arr || idx < 0 || static_cast<size_t>(idx) >= arr->intArr.size(), 0)) {
                     throwException(arr ? "java/lang/ArrayIndexOutOfBoundsException" : "java/lang/NullPointerException");
                     goto check_exc;
                 }
                 frame.pushInt(arr->intArr[idx]);
                 break;
             }
-            case 0x2F: { // laload
+            case 0x2F: {
                 int32_t idx = frame.popInt();
                 HeapObject* arr = getObject(frame.popRef());
-                if (!arr || idx < 0 || static_cast<size_t>(idx) >= arr->longArr.size()) {
+                if (__builtin_expect(!arr || idx < 0 || static_cast<size_t>(idx) >= arr->longArr.size(), 0)) {
                     throwException(arr ? "java/lang/ArrayIndexOutOfBoundsException" : "java/lang/NullPointerException");
                     goto check_exc;
                 }
                 frame.pushLong(arr->longArr[idx]);
                 break;
             }
-            case 0x32: { // aaload
+            case 0x32: {
                 int32_t idx = frame.popInt();
                 HeapObject* arr = getObject(frame.popRef());
-                if (!arr || idx < 0 || static_cast<size_t>(idx) >= arr->refArr.size()) {
+                if (__builtin_expect(!arr || idx < 0 || static_cast<size_t>(idx) >= arr->refArr.size(), 0)) {
                     throwException(arr ? "java/lang/ArrayIndexOutOfBoundsException" : "java/lang/NullPointerException");
                     goto check_exc;
                 }
                 frame.pushRef(arr->refArr[idx]);
                 break;
             }
-            case 0x33: { // baload
+            case 0x33: {
                 int32_t idx = frame.popInt();
                 HeapObject* arr = getObject(frame.popRef());
-                if (!arr || idx < 0 || static_cast<size_t>(idx) >= arr->byteArr.size()) {
+                if (__builtin_expect(!arr || idx < 0 || static_cast<size_t>(idx) >= arr->byteArr.size(), 0)) {
                     throwException(arr ? "java/lang/ArrayIndexOutOfBoundsException" : "java/lang/NullPointerException");
                     goto check_exc;
                 }
                 frame.pushInt(static_cast<int32_t>(arr->byteArr[idx]));
                 break;
             }
-            case 0x34: { // caload
+            case 0x34: {
                 int32_t idx = frame.popInt();
                 HeapObject* arr = getObject(frame.popRef());
-                if (!arr || idx < 0 || static_cast<size_t>(idx) >= arr->charArr.size()) {
+                if (__builtin_expect(!arr || idx < 0 || static_cast<size_t>(idx) >= arr->charArr.size(), 0)) {
                     throwException(arr ? "java/lang/ArrayIndexOutOfBoundsException" : "java/lang/NullPointerException");
                     goto check_exc;
                 }
                 frame.pushInt(static_cast<int32_t>(arr->charArr[idx]));
                 break;
             }
-            case 0x35: { // saload
+            case 0x35: {
                 int32_t idx = frame.popInt();
                 HeapObject* arr = getObject(frame.popRef());
-                if (!arr || idx < 0 || static_cast<size_t>(idx) >= arr->shortArr.size()) {
+                if (__builtin_expect(!arr || idx < 0 || static_cast<size_t>(idx) >= arr->shortArr.size(), 0)) {
                     throwException(arr ? "java/lang/ArrayIndexOutOfBoundsException" : "java/lang/NullPointerException");
                     goto check_exc;
                 }
@@ -880,66 +956,66 @@ NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std
             case 0x4D: frame.locals[2] = Slot::makeRef(frame.popRef()); break;
             case 0x4E: frame.locals[3] = Slot::makeRef(frame.popRef()); break;
 
-            case 0x4F: { // iastore
+            case 0x4F: {
                 int32_t v = frame.popInt();
                 int32_t idx = frame.popInt();
                 HeapObject* arr = getObject(frame.popRef());
-                if (!arr || idx < 0 || static_cast<size_t>(idx) >= arr->intArr.size()) {
+                if (__builtin_expect(!arr || idx < 0 || static_cast<size_t>(idx) >= arr->intArr.size(), 0)) {
                     throwException(arr ? "java/lang/ArrayIndexOutOfBoundsException" : "java/lang/NullPointerException");
                     goto check_exc;
                 }
                 arr->intArr[idx] = v;
                 break;
             }
-            case 0x50: { // lastore
+            case 0x50: {
                 int64_t v = frame.popLong();
                 int32_t idx = frame.popInt();
                 HeapObject* arr = getObject(frame.popRef());
-                if (!arr || idx < 0 || static_cast<size_t>(idx) >= arr->longArr.size()) {
+                if (__builtin_expect(!arr || idx < 0 || static_cast<size_t>(idx) >= arr->longArr.size(), 0)) {
                     throwException(arr ? "java/lang/ArrayIndexOutOfBoundsException" : "java/lang/NullPointerException");
                     goto check_exc;
                 }
                 arr->longArr[idx] = v;
                 break;
             }
-            case 0x53: { // aastore
+            case 0x53: {
                 Handle v = frame.popRef();
                 int32_t idx = frame.popInt();
                 HeapObject* arr = getObject(frame.popRef());
-                if (!arr || idx < 0 || static_cast<size_t>(idx) >= arr->refArr.size()) {
+                if (__builtin_expect(!arr || idx < 0 || static_cast<size_t>(idx) >= arr->refArr.size(), 0)) {
                     throwException(arr ? "java/lang/ArrayIndexOutOfBoundsException" : "java/lang/NullPointerException");
                     goto check_exc;
                 }
                 arr->refArr[idx] = v;
                 break;
             }
-            case 0x54: { // bastore
+            case 0x54: {
                 int32_t v = frame.popInt();
                 int32_t idx = frame.popInt();
                 HeapObject* arr = getObject(frame.popRef());
-                if (!arr || idx < 0 || static_cast<size_t>(idx) >= arr->byteArr.size()) {
+                if (__builtin_expect(!arr || idx < 0 || static_cast<size_t>(idx) >= arr->byteArr.size(), 0)) {
                     throwException(arr ? "java/lang/ArrayIndexOutOfBoundsException" : "java/lang/NullPointerException");
                     goto check_exc;
                 }
                 arr->byteArr[idx] = static_cast<int8_t>(v);
                 break;
             }
-            case 0x55: { // castore
+            case 0x55: {
                 int32_t v = frame.popInt();
                 int32_t idx = frame.popInt();
                 HeapObject* arr = getObject(frame.popRef());
-                if (!arr || idx < 0 || static_cast<size_t>(idx) >= arr->charArr.size()) {
+                if (__builtin_expect(!arr || idx < 0 || static_cast<size_t>(idx) >= arr->charArr.size(), 0)) {
                     throwException(arr ? "java/lang/ArrayIndexOutOfBoundsException" : "java/lang/NullPointerException");
                     goto check_exc;
                 }
                 arr->charArr[idx] = static_cast<uint16_t>(v);
                 break;
             }
-            case 0x56: { // sastore
+            case 0x56: {
                 int32_t v = frame.popInt();
                 int32_t idx = frame.popInt();
                 HeapObject* arr = getObject(frame.popRef());
-                if (!arr || idx < 0 || static_cast<size_t>(idx) >= arr->shortArr.size()) {
+                if (__builtin_expect(!arr || idx < 0 || static_cast<size_t>(idx) >= arr->shortArr.size(), 0)) {
                     throwException(arr ? "java/lang/ArrayIndexOutOfBoundsException" : "java/lang/NullPointerException");
                     goto check_exc;
                 }
@@ -947,98 +1023,68 @@ NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std
                 break;
             }
 
-            case 0x57: frame.sp -= 1; break; // pop
-            case 0x58: frame.sp -= 2; break; // pop2
-            case 0x59: { // dup
-                Slot v = frame.stack[frame.sp - 1];
-                frame.push(v);
+            case 0x57: frame.sp -= 1; break;
+            case 0x58: frame.sp -= 2; break;
+            case 0x59: { Slot v = frame.stack[frame.sp - 1]; frame.push(v); break; }
+            case 0x5A: {
+                Slot v1 = frame.pop(), v2 = frame.pop();
+                frame.push(v1); frame.push(v2); frame.push(v1);
                 break;
             }
-            case 0x5A: { // dup_x1
-                Slot v1 = frame.pop();
-                Slot v2 = frame.pop();
-                frame.push(v1);
-                frame.push(v2);
-                frame.push(v1);
+            case 0x5B: {
+                Slot v1 = frame.pop(), v2 = frame.pop(), v3 = frame.pop();
+                frame.push(v1); frame.push(v3); frame.push(v2); frame.push(v1);
                 break;
             }
-            case 0x5B: { // dup_x2
-                Slot v1 = frame.pop();
-                Slot v2 = frame.pop();
-                Slot v3 = frame.pop();
-                frame.push(v1);
-                frame.push(v3);
-                frame.push(v2);
-                frame.push(v1);
-                break;
-            }
-            case 0x5C: { // dup2
+            case 0x5C: {
                 Slot v1 = frame.stack[frame.sp - 1];
                 Slot v2 = frame.stack[frame.sp - 2];
-                frame.push(v2);
-                frame.push(v1);
+                frame.push(v2); frame.push(v1);
                 break;
             }
-            case 0x5D: { // dup2_x1
-                Slot v1 = frame.pop();
-                Slot v2 = frame.pop();
-                Slot v3 = frame.pop();
-                frame.push(v2);
-                frame.push(v1);
-                frame.push(v3);
-                frame.push(v2);
-                frame.push(v1);
+            case 0x5D: {
+                Slot v1 = frame.pop(), v2 = frame.pop(), v3 = frame.pop();
+                frame.push(v2); frame.push(v1); frame.push(v3); frame.push(v2); frame.push(v1);
                 break;
             }
-            case 0x5E: { // dup2_x2
-                Slot v1 = frame.pop();
-                Slot v2 = frame.pop();
-                Slot v3 = frame.pop();
-                Slot v4 = frame.pop();
-                frame.push(v2);
-                frame.push(v1);
-                frame.push(v4);
-                frame.push(v3);
-                frame.push(v2);
-                frame.push(v1);
+            case 0x5E: {
+                Slot v1 = frame.pop(), v2 = frame.pop(), v3 = frame.pop(), v4 = frame.pop();
+                frame.push(v2); frame.push(v1); frame.push(v4); frame.push(v3); frame.push(v2); frame.push(v1);
                 break;
             }
-            case 0x5F: { // swap
-                Slot v1 = frame.pop();
-                Slot v2 = frame.pop();
-                frame.push(v1);
-                frame.push(v2);
+            case 0x5F: {
+                Slot v1 = frame.pop(), v2 = frame.pop();
+                frame.push(v1); frame.push(v2);
                 break;
             }
 
-            // Arithmetic (int & long)
             case 0x60: { int32_t b = frame.popInt(), a = frame.popInt(); frame.pushInt(static_cast<int32_t>(static_cast<uint32_t>(a) + static_cast<uint32_t>(b))); break; }
             case 0x61: { int64_t b = frame.popLong(), a = frame.popLong(); frame.pushLong(static_cast<int64_t>(static_cast<uint64_t>(a) + static_cast<uint64_t>(b))); break; }
             case 0x64: { int32_t b = frame.popInt(), a = frame.popInt(); frame.pushInt(static_cast<int32_t>(static_cast<uint32_t>(a) - static_cast<uint32_t>(b))); break; }
             case 0x65: { int64_t b = frame.popLong(), a = frame.popLong(); frame.pushLong(static_cast<int64_t>(static_cast<uint64_t>(a) - static_cast<uint64_t>(b))); break; }
             case 0x68: { int32_t b = frame.popInt(), a = frame.popInt(); frame.pushInt(static_cast<int32_t>(static_cast<uint32_t>(a) * static_cast<uint32_t>(b))); break; }
             case 0x69: { int64_t b = frame.popLong(), a = frame.popLong(); frame.pushLong(static_cast<int64_t>(static_cast<uint64_t>(a) * static_cast<uint64_t>(b))); break; }
-            case 0x6C: { // idiv
+            case 0x6C: {
                 int32_t b = frame.popInt(), a = frame.popInt();
-                if (b == 0) { throwException("java/lang/ArithmeticException"); goto check_exc; }
+                if (__builtin_expect(b == 0, 0)) { throwException("java/lang/ArithmeticException"); goto check_exc; }
                 frame.pushInt((a == INT32_MIN && b == -1) ? INT32_MIN : (a / b));
                 break;
             }
-            case 0x6D: { // ldiv
+            case 0x6D: {
                 int64_t b = frame.popLong(), a = frame.popLong();
-                if (b == 0) { throwException("java/lang/ArithmeticException"); goto check_exc; }
+                if (__builtin_expect(b == 0, 0)) { throwException("java/lang/ArithmeticException"); goto check_exc; }
                 frame.pushLong((a == INT64_MIN && b == -1) ? INT64_MIN : (a / b));
                 break;
             }
-            case 0x70: { // irem
+            case 0x70: {
                 int32_t b = frame.popInt(), a = frame.popInt();
-                if (b == 0) { throwException("java/lang/ArithmeticException"); goto check_exc; }
+                if (__builtin_expect(b == 0, 0)) { throwException("java/lang/ArithmeticException"); goto check_exc; }
                 frame.pushInt((a == INT32_MIN && b == -1) ? 0 : (a % b));
                 break;
             }
-            case 0x71: { // lrem
+            case 0x71: {
                 int64_t b = frame.popLong(), a = frame.popLong();
-                if (b == 0) { throwException("java/lang/ArithmeticException"); goto check_exc; }
+                if (__builtin_expect(b == 0, 0)) { throwException("java/lang/ArithmeticException"); goto check_exc; }
                 frame.pushLong((a == INT64_MIN && b == -1) ? 0 : (a % b));
                 break;
             }
@@ -1059,28 +1105,25 @@ NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std
             case 0x82: { int32_t b = frame.popInt(), a = frame.popInt(); frame.pushInt(a ^ b); break; }
             case 0x83: { int64_t b = frame.popLong(), a = frame.popLong(); frame.pushLong(a ^ b); break; }
 
-            case 0x84: { // iinc
+            case 0x84: {
                 uint8_t idx = code[frame.pc++];
                 int8_t inc = static_cast<int8_t>(code[frame.pc++]);
                 frame.locals[idx] = Slot::makeInt(frame.locals[idx].asInt() + inc);
                 break;
             }
 
-            // Conversions
-            case 0x85: { int32_t v = frame.popInt(); frame.pushLong(static_cast<int64_t>(v)); break; } // i2l
-            case 0x88: { int64_t v = frame.popLong(); frame.pushInt(static_cast<int32_t>(v)); break; } // l2i
-            case 0x91: { int32_t v = frame.popInt(); frame.pushInt(static_cast<int32_t>(static_cast<int8_t>(v))); break; } // i2b
-            case 0x92: { int32_t v = frame.popInt(); frame.pushInt(static_cast<int32_t>(static_cast<uint16_t>(v))); break; } // i2c
-            case 0x93: { int32_t v = frame.popInt(); frame.pushInt(static_cast<int32_t>(static_cast<int16_t>(v))); break; } // i2s
+            case 0x85: { int32_t v = frame.popInt(); frame.pushLong(static_cast<int64_t>(v)); break; }
+            case 0x88: { int64_t v = frame.popLong(); frame.pushInt(static_cast<int32_t>(v)); break; }
+            case 0x91: { int32_t v = frame.popInt(); frame.pushInt(static_cast<int32_t>(static_cast<int8_t>(v))); break; }
+            case 0x92: { int32_t v = frame.popInt(); frame.pushInt(static_cast<int32_t>(static_cast<uint16_t>(v))); break; }
+            case 0x93: { int32_t v = frame.popInt(); frame.pushInt(static_cast<int32_t>(static_cast<int16_t>(v))); break; }
 
-            case 0x94: { // lcmp
-                int64_t b = frame.popLong();
-                int64_t a = frame.popLong();
+            case 0x94: {
+                int64_t b = frame.popLong(), a = frame.popLong();
                 frame.pushInt((a > b) ? 1 : (a < b ? -1 : 0));
                 break;
             }
 
-            // Branches
             case 0x99: { int16_t off = readS16BE(code + frame.pc); frame.pc += 2; if (frame.popInt() == 0) frame.pc = opPc + off; break; }
             case 0x9A: { int16_t off = readS16BE(code + frame.pc); frame.pc += 2; if (frame.popInt() != 0) frame.pc = opPc + off; break; }
             case 0x9B: { int16_t off = readS16BE(code + frame.pc); frame.pc += 2; if (frame.popInt() < 0)  frame.pc = opPc + off; break; }
@@ -1097,25 +1140,21 @@ NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std
 
             case 0xA5: { int16_t off = readS16BE(code + frame.pc); frame.pc += 2; Handle b = frame.popRef(), a = frame.popRef(); if (a == b) frame.pc = opPc + off; break; }
             case 0xA6: { int16_t off = readS16BE(code + frame.pc); frame.pc += 2; Handle b = frame.popRef(), a = frame.popRef(); if (a != b) frame.pc = opPc + off; break; }
-            case 0xA7: { int16_t off = readS16BE(code + frame.pc); frame.pc = opPc + off; break; } // goto
-            case 0xC8: { int32_t off = readS32BE(code + frame.pc); frame.pc = opPc + off; break; } // goto_w
+            case 0xA7: { int16_t off = readS16BE(code + frame.pc); frame.pc = opPc + off; break; }
+            case 0xC8: { int32_t off = readS32BE(code + frame.pc); frame.pc = opPc + off; break; }
 
-            case 0xAA: { // tableswitch
+            case 0xAA: {
                 uint32_t pad = (4 - ((opPc + 1) & 3)) & 3;
                 uint32_t p = opPc + 1 + pad;
                 int32_t dflt = readS32BE(code + p);
                 int32_t lo = readS32BE(code + p + 4);
                 int32_t hi = readS32BE(code + p + 8);
                 int32_t key = frame.popInt();
-                if (key < lo || key > hi) {
-                    frame.pc = opPc + dflt;
-                } else {
-                    int32_t off = readS32BE(code + p + 12 + (key - lo) * 4);
-                    frame.pc = opPc + off;
-                }
+                if (key < lo || key > hi) frame.pc = opPc + dflt;
+                else frame.pc = opPc + readS32BE(code + p + 12 + (key - lo) * 4);
                 break;
             }
-            case 0xAB: { // lookupswitch
+            case 0xAB: {
                 uint32_t pad = (4 - ((opPc + 1) & 3)) & 3;
                 uint32_t p = opPc + 1 + pad;
                 int32_t dflt = readS32BE(code + p);
@@ -1133,70 +1172,50 @@ NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std
                 break;
             }
 
-            // Returns
             case 0xAC: result.hasRet = true; result.ret = Slot::makeInt(frame.popInt()); return result;
             case 0xAD: result.hasRet = true; result.isWide = true; result.ret = Slot::makeLong(frame.popLong()); return result;
             case 0xB0: result.hasRet = true; result.ret = Slot::makeRef(frame.popRef()); return result;
             case 0xB1: return result;
 
-            // Fields
+            // Cached O(1) Field Access
             case 0xB2: { // getstatic
                 uint16_t idx = readU16BE(code + frame.pc);
                 frame.pc += 2;
-                std::string fCls, fName, fDesc;
-                cls->cpMemberRef(idx, fCls, fName, fDesc);
-                ClassInfo* targetCls = loadClass(fCls);
-                ensureInitialized(targetCls);
-                ClassInfo* owner = nullptr;
-                int32_t slot = -1;
-                if (findStaticField(targetCls, fName, fDesc, owner, slot)) {
-                    ensureInitialized(owner);
-                    const Slot& val = staticFields_[owner][slot];
-                    if (fDesc == "J") frame.pushLong(val.asLong());
+                ResolvedCpEntry& rc = resolveStaticFieldCp(cls, idx);
+                if (__builtin_expect(rc.ownerCls != nullptr, 1)) {
+                    const Slot& val = staticFields_[rc.ownerCls][rc.fieldSlot];
+                    if (rc.isWide) frame.pushLong(val.asLong());
                     else frame.push(val);
+                } else if (rc.resolvedNativePtr) {
+                    auto r = (*reinterpret_cast<NativeMethodFn*>(rc.resolvedNativePtr))(*this, {});
+                    frame.push(r.ret);
                 } else {
-                    // Check native static field (e.g. java/lang/System.out)
-                    NativeMethodFn* nf = findNative(targetCls, fCls, "$get_" + fName, fDesc);
-                    if (nf) {
-                        auto r = (*nf)(*this, {});
-                        frame.push(r.ret);
-                    } else {
-                        platform::logError("Missing static field %s.%s:%s", fCls.c_str(), fName.c_str(), fDesc.c_str());
-                        frame.pushRef(0);
-                    }
+                    frame.pushRef(0);
                 }
                 break;
             }
             case 0xB3: { // putstatic
                 uint16_t idx = readU16BE(code + frame.pc);
                 frame.pc += 2;
-                std::string fCls, fName, fDesc;
-                cls->cpMemberRef(idx, fCls, fName, fDesc);
-                ClassInfo* targetCls = loadClass(fCls);
-                ensureInitialized(targetCls);
-                ClassInfo* owner = nullptr;
-                int32_t slot = -1;
-                Slot val = (fDesc == "J") ? Slot::makeLong(frame.popLong()) : frame.pop();
-                if (findStaticField(targetCls, fName, fDesc, owner, slot)) {
-                    ensureInitialized(owner);
-                    staticFields_[owner][slot] = val;
+                ResolvedCpEntry& rc = resolveStaticFieldCp(cls, idx);
+                Slot val = rc.isWide ? Slot::makeLong(frame.popLong()) : frame.pop();
+                if (__builtin_expect(rc.ownerCls != nullptr, 1)) {
+                    staticFields_[rc.ownerCls][rc.fieldSlot] = val;
                 }
                 break;
             }
             case 0xB4: { // getfield
                 uint16_t idx = readU16BE(code + frame.pc);
                 frame.pc += 2;
-                std::string fCls, fName, fDesc;
-                cls->cpMemberRef(idx, fCls, fName, fDesc);
+                ResolvedCpEntry& rc = resolveInstFieldCp(cls, idx);
                 HeapObject* obj = getObject(frame.popRef());
-                if (!obj) { throwException("java/lang/NullPointerException"); goto check_exc; }
-                ClassInfo* refCls = loadClass(fCls);
-                int32_t slot = findInstanceField(refCls ? refCls : obj->cls, fName, fDesc);
-                if (slot >= 0 && slot < static_cast<int32_t>(obj->fields.size())) {
-                    if (fDesc == "J") frame.pushLong(obj->fields[slot].asLong());
+                if (__builtin_expect(!obj, 0)) { throwException("java/lang/NullPointerException"); goto check_exc; }
+                int32_t slot = rc.fieldSlot;
+                if (__builtin_expect(slot >= 0 && slot < static_cast<int32_t>(obj->fields.size()), 1)) {
+                    if (rc.isWide) frame.pushLong(obj->fields[slot].asLong());
                     else frame.push(obj->fields[slot]);
                 } else {
-                    if (fDesc == "J") frame.pushLong(0);
+                    if (rc.isWide) frame.pushLong(0);
                     else frame.pushInt(0);
                 }
                 break;
@@ -1204,44 +1223,39 @@ NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std
             case 0xB5: { // putfield
                 uint16_t idx = readU16BE(code + frame.pc);
                 frame.pc += 2;
-                std::string fCls, fName, fDesc;
-                cls->cpMemberRef(idx, fCls, fName, fDesc);
-                Slot val = (fDesc == "J") ? Slot::makeLong(frame.popLong()) : frame.pop();
+                ResolvedCpEntry& rc = resolveInstFieldCp(cls, idx);
+                Slot val = rc.isWide ? Slot::makeLong(frame.popLong()) : frame.pop();
                 HeapObject* obj = getObject(frame.popRef());
-                if (!obj) { throwException("java/lang/NullPointerException"); goto check_exc; }
-                ClassInfo* refCls = loadClass(fCls);
-                int32_t slot = findInstanceField(refCls ? refCls : obj->cls, fName, fDesc);
-                if (slot >= 0 && slot < static_cast<int32_t>(obj->fields.size())) {
+                if (__builtin_expect(!obj, 0)) { throwException("java/lang/NullPointerException"); goto check_exc; }
+                int32_t slot = rc.fieldSlot;
+                if (__builtin_expect(slot >= 0 && slot < static_cast<int32_t>(obj->fields.size()), 1)) {
                     obj->fields[slot] = val;
                 }
                 break;
             }
 
-            // Invocations
             case 0xB6:
             case 0xB7:
             case 0xB8: {
                 uint16_t idx = readU16BE(code + frame.pc);
                 frame.pc += 2;
-                dispatchInvoke(op, frame, idx);
-                goto check_exc;
-            }
-            case 0xB9: { // invokeinterface
-                uint16_t idx = readU16BE(code + frame.pc);
-                frame.pc += 4; // idx(2) + count(1) + 0(1)
-                dispatchInvoke(op, frame, idx);
-                goto check_exc;
-            }
-
-            // Object & Array creation
-            case 0xBB: { // new
-                uint16_t idx = readU16BE(code + frame.pc);
-                frame.pc += 2;
-                ClassInfo* c = loadClass(cls->cpClassName(idx));
-                frame.pushRef(allocObject(c));
+                if (__builtin_expect(!dispatchInvoke(op, frame, idx), 0)) goto check_exc;
                 break;
             }
-            case 0xBC: { // newarray
+            case 0xB9: {
+                uint16_t idx = readU16BE(code + frame.pc);
+                frame.pc += 4;
+                if (__builtin_expect(!dispatchInvoke(op, frame, idx), 0)) goto check_exc;
+                break;
+            }
+
+            case 0xBB: {
+                uint16_t idx = readU16BE(code + frame.pc);
+                frame.pc += 2;
+                frame.pushRef(allocObject(resolveClassCp(cls, idx)));
+                break;
+            }
+            case 0xBC: {
                 uint8_t atype = code[frame.pc++];
                 int32_t count = frame.popInt();
                 switch (atype) {
@@ -1255,16 +1269,16 @@ NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std
                 }
                 break;
             }
-            case 0xBD: { // anewarray
+            case 0xBD: {
                 uint16_t idx = readU16BE(code + frame.pc);
                 frame.pc += 2;
                 int32_t count = frame.popInt();
                 frame.pushRef(allocRefArray(cls->cpClassName(idx), count));
                 break;
             }
-            case 0xBE: { // arraylength
+            case 0xBE: {
                 HeapObject* arr = getObject(frame.popRef());
-                if (!arr) { throwException("java/lang/NullPointerException"); goto check_exc; }
+                if (__builtin_expect(!arr, 0)) { throwException("java/lang/NullPointerException"); goto check_exc; }
                 int32_t len = 0;
                 switch (arr->kind) {
                     case ObjectKind::ByteArray: len = static_cast<int32_t>(arr->byteArr.size()); break;
@@ -1278,12 +1292,12 @@ NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std
                 frame.pushInt(len);
                 break;
             }
-            case 0xBF: { // athrow
+            case 0xBF: {
                 Handle exc = frame.popRef();
                 pendingException_ = exc ? exc : allocObjectByName("java/lang/NullPointerException");
                 goto check_exc;
             }
-            case 0xC0: { // checkcast
+            case 0xC0: {
                 uint16_t idx = readU16BE(code + frame.pc);
                 frame.pc += 2;
                 Handle h = frame.stack[frame.sp - 1].asRef();
@@ -1293,7 +1307,7 @@ NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std
                 }
                 break;
             }
-            case 0xC1: { // instanceof
+            case 0xC1: {
                 uint16_t idx = readU16BE(code + frame.pc);
                 frame.pc += 2;
                 Handle h = frame.popRef();
@@ -1301,11 +1315,11 @@ NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std
                 break;
             }
             case 0xC2:
-            case 0xC3: { // monitorenter / monitorexit (single-threaded)
+            case 0xC3: {
                 (void)frame.popRef();
                 break;
             }
-            case 0xC4: { // wide
+            case 0xC4: {
                 uint8_t wop = code[frame.pc++];
                 uint16_t idx = readU16BE(code + frame.pc);
                 frame.pc += 2;
@@ -1329,24 +1343,22 @@ NativeCallResult Jvm::invokeMethod(ClassInfo* cls, MethodInfo* method, const std
                 }
                 break;
             }
-            case 0xC5: { // multianewarray
+            case 0xC5: {
                 uint16_t idx = readU16BE(code + frame.pc);
                 uint8_t dimsCount = code[frame.pc + 2];
                 frame.pc += 3;
                 std::vector<int32_t> dims(dimsCount);
-                for (int i = dimsCount - 1; i >= 0; --i) {
-                    dims[i] = frame.popInt();
-                }
+                for (int i = dimsCount - 1; i >= 0; --i) dims[i] = frame.popInt();
                 frame.pushRef(allocMultiArray(cls->cpClassName(idx), dims, 0));
                 break;
             }
-            case 0xC6: { // ifnull
+            case 0xC6: {
                 int16_t off = readS16BE(code + frame.pc);
                 frame.pc += 2;
                 if (frame.popRef() == 0) frame.pc = opPc + off;
                 break;
             }
-            case 0xC7: { // ifnonnull
+            case 0xC7: {
                 int16_t off = readS16BE(code + frame.pc);
                 frame.pc += 2;
                 if (frame.popRef() != 0) frame.pc = opPc + off;
