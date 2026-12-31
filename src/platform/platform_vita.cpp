@@ -77,7 +77,7 @@ ScaleMode gScaleMode = ScaleMode::Fullscreen;
 ScanlineMode gScanlines = ScanlineMode::Off;
 SpeedMode gSpeedMode = SpeedMode::Normal;
 bool gBilinear = false;
-bool gSwapJumpBoost = false; // false: X=OK/Boost, O=Jump; true: X=Jump, O=OK/Boost
+bool gSwapJumpBoost = false; // false (default): X=Jump, O=OK/Boost/Attack; true: X=OK/Boost/Attack, O=Jump
 bool gShowFps = false;
 
 bool gMenuOpen = false;
@@ -212,11 +212,11 @@ void drawSideLegend() {
 
     vita2d_pgf_draw_text(gPgf, 30, 250, gold, 0.85f, "ACTION");
     if (!gSwapJumpBoost) {
-        vita2d_pgf_draw_text(gPgf, 30, 278, white, 0.78f, "Cross : OK / Boost / Atk");
-        vita2d_pgf_draw_text(gPgf, 30, 304, white, 0.78f, "Circle : Jump");
-    } else {
         vita2d_pgf_draw_text(gPgf, 30, 278, white, 0.78f, "Cross : Jump");
         vita2d_pgf_draw_text(gPgf, 30, 304, white, 0.78f, "Circle : OK / Boost / Atk");
+    } else {
+        vita2d_pgf_draw_text(gPgf, 30, 278, white, 0.78f, "Cross : OK / Boost / Atk");
+        vita2d_pgf_draw_text(gPgf, 30, 304, white, 0.78f, "Circle : Jump");
     }
     vita2d_pgf_draw_text(gPgf, 30, 330, white, 0.78f, "Square : Spin / Crouch");
 
@@ -273,7 +273,7 @@ void drawQuickMenuOverlay() {
     std::snprintf(line1, sizeof(line1), "Filter      : %s", gBilinear ? "Bilinear Smooth" : "Nearest Sharp");
     std::snprintf(line2, sizeof(line2), "Scanlines   : %s", scanNames[static_cast<int>(gScanlines)]);
     std::snprintf(line3, sizeof(line3), "Game Speed  : %s", speedNames[static_cast<int>(gSpeedMode)]);
-    std::snprintf(line4, sizeof(line4), "Controls    : %s", gSwapJumpBoost ? "X=Jump / O=Boost" : "X=Boost / O=Jump");
+    std::snprintf(line4, sizeof(line4), "Controls    : %s", gSwapJumpBoost ? "X=Boost / O=Jump" : "X=Jump / O=Boost");
     std::snprintf(line5, sizeof(line5), "Audio Vol   : %d%%", gMasterVolume.load());
     std::snprintf(line6, sizeof(line6), "FPS Counter : %s", gShowFps ? "Shown" : "Hidden");
 
@@ -591,11 +591,11 @@ std::vector<KeyEvent> pollInput() {
     else if (ry > kDeadzone && rx > kDeadzone) cur.ballRight = true;
 
     if (!gSwapJumpBoost) {
-        cur.fire = (btn & SCE_CTRL_CROSS) != 0;
-        cur.jump = (btn & SCE_CTRL_CIRCLE) != 0;
-    } else {
         cur.jump = (btn & SCE_CTRL_CROSS) != 0;
         cur.fire = (btn & SCE_CTRL_CIRCLE) != 0;
+    } else {
+        cur.fire = (btn & SCE_CTRL_CROSS) != 0;
+        cur.jump = (btn & SCE_CTRL_CIRCLE) != 0;
     }
 
     emitEdge(events, gPrevKeys.up, cur.up, kKeyUp);

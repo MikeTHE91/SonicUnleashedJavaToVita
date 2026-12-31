@@ -15,8 +15,8 @@ Native PlayStation Vita port of **Sonic Unleashed (J2ME v1.29)** built in C++17 
 |---|---|
 | **D-Pad / Left Stick** | Move / Menu Navigation / Jump (Up) / Crouch (Down) |
 | **Right Stick (Diagonals)** | Quick Jump Left (`1`), Jump Right (`3`), Sonic Ball Left (`7`), Sonic Ball Right (`9`) |
-| **Cross (✕)** | OK / Sonic Boost / Werehog Attack *(swappable with ○ in SELECT menu)* |
-| **Circle (○)** | Jump *(swappable with ✕ in SELECT menu)* |
+| **Cross (✕)** | Jump *(swappable with ○ in SELECT menu)* |
+| **Circle (○)** | OK / Sonic Boost / Werehog Attack *(swappable with ✕ in SELECT menu)* |
 | **Square (□)** | Spin Ball / Crouch |
 | **Triangle (△) / L** | Left Softkey (Yes / Select / Confirm) |
 | **R / START** | Right Softkey (No / Pause / Back) |
